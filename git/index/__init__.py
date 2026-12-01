@@ -10,7 +10,9 @@ __all__ = [
     "IndexEntry",
     "IndexFile",
     "StageType",
+    "StagedReview",
 ]
 
 from .base import CheckoutError, IndexFile
+from .review import StagedReview
 from .typ import BaseIndexEntry, BlobFilter, IndexEntry, StageType

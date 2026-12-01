@@ -352,6 +352,50 @@ Create new indices from other trees or as result of a merge. Write that result t
     :start-after: # [24-test_references_and_objects]
     :end-before: # ![24-test_references_and_objects]
 
+Reviewing staged changes and publishing them later
+***************************************************
+
+Sometimes changes must be reviewed before they can be committed, while other
+people keep staging more work in the meantime. :meth:`IndexFile.review_staged
+<git.index.base.IndexFile.review_staged>` captures an immutable snapshot of the
+currently staged tree together with the commit the target branch points to at
+that moment. The snapshot is unaffected by later edits, and neither the working
+tree nor the default index are modified.
+
+.. code-block:: python
+
+    branch = "refs/heads/" + repo.head.reference.name
+    review = repo.index.review_staged(branch)
+
+    # Hex SHA of the branch's commit at review time.
+    base_sha = review.base_sha
+
+    # (path, before, after) tuples sorted by path. A missing side is None,
+    # otherwise it is (integer mode, hex object ID). Mode-only changes are
+    # included; a rename appears as one deletion and one addition.
+    for path, before, after in review.changes:
+        print(path, before, after)
+
+    # Read the raw blob bytes of the reviewed version. Symlinks return their
+    # target text. Missing paths raise KeyError; directories and submodules
+    # raise ValueError.
+    data = review.read_staged("some/file.txt")
+
+Once the review is approved, :meth:`IndexFile.commit_reviewed
+<git.index.base.IndexFile.commit_reviewed>` runs the ``pre-commit`` and
+``commit-msg`` hooks against a private index containing the reviewed tree,
+creates a commit whose single parent is ``base_sha`` and whose tree is the
+reviewed one, and advances the branch only if it still points at ``base_sha``.
+The ``post-commit`` hook runs after the branch was advanced. Concurrent
+publications against the same old branch pointer have at most one winner; the
+losing call raises :class:`ValueError`.
+
+.. code-block:: python
+
+    commit = repo.index.commit_reviewed(review, "approved changes")
+    assert commit.parents[0].hexsha == review.base_sha
+    assert commit.tree.hexsha == review.tree_binsha.hex()
+
 Handling Remotes
 ****************
 

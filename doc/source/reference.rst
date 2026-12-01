@@ -125,6 +125,14 @@ Index.Util
    :undoc-members:
    :special-members:
 
+Index.Review
+------------
+
+.. automodule:: git.index.review
+   :members:
+   :undoc-members:
+   :special-members:
+
 GitCmd
 ------
 

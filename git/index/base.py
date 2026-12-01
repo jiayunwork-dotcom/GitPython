@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 
     from git.refs.reference import Reference
     from git.repo import Repo
+    from git.index.review import StagedReview
 
 
 Treeish = Union[Tree, Commit, str, bytes]
@@ -1173,6 +1174,82 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):
         if not skip_hooks:
             run_commit_hook("post-commit", self)
         return rval
+
+    def review_staged(self, branch: str) -> "StagedReview":
+        """Capture an immutable review of the currently staged changes.
+
+        The review snapshots the staged tree and the commit `branch` points to
+        right now. It does not move the branch, change the index, or change the
+        working tree. The index can keep being edited and staged to afterwards;
+        the review keeps referring to the version captured here.
+
+        :param branch:
+            Full name of an existing local branch reference, e.g.
+            ``refs/heads/master``.
+
+        :return:
+            An immutable :class:`~git.index.review.StagedReview` exposing:
+
+            * ``branch`` - the full branch reference name,
+            * ``base_sha`` - the hex SHA of the branch's commit at review time,
+            * ``changes`` - a tuple of ``(path, before, after)`` tuples sorted
+              by path, comparing the base commit's tree with the staged tree.
+              Each side is either ``None`` (the path is absent) or a
+              ``(integer mode, hex object ID)`` tuple. Changes of mode only are
+              included; renames appear as one deletion and one addition.
+
+            Use ``review.read_staged(path)`` to retrieve the raw blob bytes of
+            the reviewed version; symlinks return their target text. Missing
+            paths raise :exc:`KeyError`, directories and submodules raise
+            :exc:`ValueError`.
+
+        :raise ValueError:
+            If the repository is bare, this is not the default index, `branch`
+            is not an existing ``refs/heads/...`` reference, or a merge is in
+            progress.
+        """
+        from .review import review_staged as _review_staged
+
+        return _review_staged(self, branch)
+
+    def commit_reviewed(self, review: "StagedReview", message: str) -> Commit:
+        """Commit the tree captured by `review` and advance its branch.
+
+        The ``pre-commit`` and ``commit-msg`` hooks run in that order, each
+        receiving a private temporary index whose content is exactly the
+        reviewed tree; the default index and the working tree are not modified.
+        A ``commit-msg`` hook may rewrite the message as usual. If a hook
+        changes the temporary index so its tree no longer equals the reviewed
+        tree, :exc:`ValueError` is raised.
+
+        Afterwards a commit is created from the reviewed tree whose single
+        parent is the review's ``base_sha``. The target branch is advanced to
+        that commit only if it still points at ``base_sha``; the
+        compare-and-swap is locked, so concurrent publications against the same
+        old pointer have at most one winner. ``post-commit`` runs only after the
+        branch was advanced, using the default index.
+
+        :param review:
+            A :class:`~git.index.review.StagedReview` previously returned by
+            :meth:`review_staged` on this repository's index.
+
+        :param message:
+            Commit message, subject to modification by the ``commit-msg`` hook.
+
+        :return:
+            The newly created :class:`~git.objects.commit.Commit`.
+
+        :raise ValueError:
+            If `review` was not produced by this repository's index, if a hook
+            altered the reviewed tree, or if the target branch no longer points
+            at the reviewed base commit.
+
+        :raise git.exc.HookExecutionError:
+            If one of the hooks fails.
+        """
+        from .review import commit_reviewed as _commit_reviewed
+
+        return _commit_reviewed(self, review, message)
 
     def _write_commit_editmsg(self, message: str) -> None:
         with open(self._commit_editmsg_filepath(), "wb") as commit_editmsg_file:

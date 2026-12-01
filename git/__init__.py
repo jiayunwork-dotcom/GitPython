@@ -62,6 +62,7 @@ __all__ = [
     "RootUpdateProgress",
     "Sequence",  # Deprecated - import from `typing`, or `collections.abc` in 3.9+.
     "StageType",
+    "StagedReview",
     "Stats",
     "Submodule",
     "SymbolicReference",
@@ -169,6 +170,7 @@ try:
         IndexEntry,
         IndexFile,
         StageType,
+        StagedReview,
         # NOTE: This tells type checkers what util resolves to. We delete it, and it is
         # really resolved by __getattr__, which warns. See below on what to use instead.
         util,
