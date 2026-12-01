@@ -731,7 +731,7 @@ class Repo:
         """
         return (c.tree for c in self.iter_commits(*args, **kwargs))
 
-    def tree(self, rev: Union[Tree_ish, str, None] = None) -> "Tree":
+    def tree(self, rev: Union[Tree_ish, str, None] = None, *, local_objects_only: bool = False) -> "Tree":
         """The :class:`~git.objects.tree.Tree` object for the given tree-ish revision.
 
         Examples::
@@ -741,17 +741,68 @@ class Repo:
         :param rev:
             A revision pointing to a Treeish (being a commit or tree).
 
+        :param local_objects_only:
+            Keyword-only argument. If ``True``, `rev` must be a 40 character
+            lowercase hexadecimal commit id and the returned tree (including
+            traversal, subtree lookup and blob reads through it) is resolved
+            using only loose objects and packs below this repository's own
+            ``<common_dir>/objects`` directory, ignoring alternates, external
+            object directories and replacement references. No git process is
+            spawned and neither the repository configuration nor the process
+            environment is consulted. Missing or wrongly typed objects raise
+            :exc:`ValueError` at the point where they are read.
+
         :return:
             :class:`~git.objects.tree.Tree`
+
+        :raise ValueError:
+            If `local_objects_only` is ``True`` and `rev` is not a 40
+            character lowercase hexadecimal string.
 
         :note:
             If you need a non-root level tree, find it by iterating the root tree.
             Otherwise it cannot know about its path relative to the repository root and
             subsequent operations might have unexpected results.
         """
+        if local_objects_only:
+            from git.objects.local import local_object_id, local_tree
+
+            local_object_id(rev)
+            return local_tree(self, rev)
         if rev is None:
             return self.head.commit.tree
         return self.rev_parse(str(rev) + "^{tree}")
+
+    def local_snapshot_gaps(self, commit_id: Any) -> Tuple[str, ...]:
+        """Check which objects of a commit snapshot are missing locally.
+
+        Only loose objects and pack files inside this repository's own
+        ``<common_dir>/objects`` directory are consulted; shared object stores
+        (alternates), external object directories and replacement references
+        are ignored, and no git process, repository configuration or process
+        environment is involved. This makes the check represent what would
+        still be readable after the repository is moved away from its shared
+        object library.
+
+        The commit itself, its root tree, every reachable subtree and every
+        blob (including the target text of symbolic links, which is stored as a
+        blob) are inspected. Parent commits and the target commits referenced
+        by submodule gitlinks are not checked.
+
+        :param commit_id:
+            A 40 character lowercase hexadecimal commit id.
+
+        :return:
+            A tuple of hex object ids that cannot be read locally or whose
+            object type is wrong, deduplicated and sorted lexicographically.
+            An empty tuple means the whole snapshot is available locally.
+
+        :raise ValueError:
+            If `commit_id` is not a 40 character lowercase hexadecimal string.
+        """
+        from git.objects.local import local_snapshot_gaps
+
+        return local_snapshot_gaps(self, commit_id)
 
     def iter_commits(
         self,
@@ -1557,6 +1608,8 @@ class Repo:
         ostream: Union[TextIO, BinaryIO],
         treeish: Optional[str] = None,
         prefix: Optional[str] = None,
+        *,
+        local_objects_only: bool = False,
         **kwargs: Any,
     ) -> Repo:
         """Archive the tree at the given revision.
@@ -1570,6 +1623,18 @@ class Repo:
         :param prefix:
             The optional prefix to prepend to each filename in the archive.
 
+        :param local_objects_only:
+            Keyword-only argument. If ``True``, the archive is produced without
+            spawning git and reads only loose objects and packs below this
+            repository's own ``<common_dir>/objects`` directory, ignoring
+            alternates, external object directories and replacement references.
+            In this mode `treeish` must be a 40 character lowercase hexadecimal
+            commit id, the whole tree is archived (``path`` is not allowed),
+            `prefix` must be ``None`` and ``format`` may only be omitted or set
+            to ``"tar"``; all other :manpage:`git-archive(1)` options must be
+            omitted as well. The snapshot is checked before the first byte is
+            written, so a non-rewindable stream never receives partial output.
+
         :param kwargs:
             Additional arguments passed to :manpage:`git-archive(1)`:
 
@@ -1582,9 +1647,36 @@ class Repo:
         :raise git.exc.GitCommandError:
             If something went wrong.
 
+        :raise ValueError:
+            If `local_objects_only` is ``True`` and an argument is not allowed
+            in local mode, or if objects required for the archive are missing
+            locally.
+
         :return:
             self
         """
+        if local_objects_only:
+            from git.objects.local import local_object_id, write_local_archive
+
+            if prefix is not None:
+                raise ValueError("prefix must be None when local_objects_only=True")
+            if not isinstance(treeish, str):
+                raise ValueError(
+                    "treeish must be a 40 character lowercase hexadecimal commit id when local_objects_only=True"
+                )
+            local_object_id(treeish)
+            archive_format = kwargs.pop("format", "tar")
+            if archive_format != "tar":
+                raise ValueError("Only format='tar' is supported when local_objects_only=True")
+            if kwargs:
+                raise ValueError(
+                    "No additional git-archive options are supported when"
+                    " local_objects_only=True, got %r" % sorted(kwargs)
+                )
+            if not hasattr(ostream, "write"):
+                raise ValueError("ostream must be a writable binary stream when local_objects_only=True")
+            return write_local_archive(self, cast(BinaryIO, ostream), treeish)
+        # END handle local-only archives
         if treeish is None:
             treeish = self.head.commit
         if prefix and "prefix" not in kwargs:
