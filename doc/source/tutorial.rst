@@ -381,6 +381,12 @@ tree nor the default index are modified.
     # raise ValueError.
     data = review.read_staged("some/file.txt")
 
+    # The same lookup works for paths containing backslashes, spaces or other
+    # unusual bytes. A name that was not valid UTF-8 in the index is exposed
+    # with surrogate escapes (U+DC00 plus the byte value), so every name stays
+    # distinct and round-trips back to its original bytes.
+    raw = review.read_staged("back\\slash name")
+
 Once the review is approved, :meth:`IndexFile.commit_reviewed
 <git.index.base.IndexFile.commit_reviewed>` runs the ``pre-commit`` and
 ``commit-msg`` hooks against a private index containing the reviewed tree,

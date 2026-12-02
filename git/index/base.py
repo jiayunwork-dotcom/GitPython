@@ -42,6 +42,7 @@ from .fun import (
     S_IFGITLINK,
     aggressive_tree_merge,
     entry_key,
+    index_entry_sort_key,
     read_cache,
     run_commit_hook,
     stat_mode_to_index_mode,
@@ -200,7 +201,9 @@ class IndexFile(LazyMixin, git_diff.Diffable, Serializable):
 
     def _entries_sorted(self) -> List[IndexEntry]:
         """:return: List of entries, in a sorted fashion, first by path, then by stage"""
-        return sorted(self.entries.values(), key=lambda e: (e.path, e.stage))
+        # Git orders entries by the raw bytes of their paths (see
+        # index_entry_sort_key), not by decoded Unicode code points.
+        return sorted(self.entries.values(), key=index_entry_sort_key)
 
     def _serialize(self, stream: IO, ignore_extension_data: bool = False) -> "IndexFile":
         entries = self._entries_sorted()

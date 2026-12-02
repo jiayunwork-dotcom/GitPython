@@ -13,6 +13,8 @@ __all__ = [
     "S_IFGITLINK",
     "run_commit_hook",
     "hook_path",
+    "index_path_bytes",
+    "index_entry_sort_key",
 ]
 
 from io import BytesIO
@@ -27,7 +29,7 @@ from gitdb.base import IStream
 from gitdb.typ import str_tree_type
 
 from git.cmd import handle_process_output, safer_popen
-from git.compat import defenc, force_bytes, force_text, safe_decode
+from git.compat import defenc, force_text, safe_decode
 from git.exc import HookExecutionError, UnmergedEntriesError
 from git.objects.fun import (
     traverse_tree_recursive,
@@ -57,6 +59,29 @@ S_IFGITLINK = S_IFLNK | S_IFDIR
 """Flags for a submodule."""
 
 CE_NAMEMASK_INV = ~CE_NAMEMASK
+
+
+def index_path_bytes(path: "PathLike") -> bytes:
+    """Return the raw on-disk bytes of an index entry path.
+
+    Paths are kept as :class:`str` in :attr:`IndexFile.entries
+    <git.index.base.IndexFile.entries>`. Bytes that were not valid UTF-8 when
+    the index was read are represented with lone surrogates (see
+    :func:`index_entry_sort_key`), so encoding with ``surrogateescape``
+    recovers the exact original bytes, byte for byte.
+    """
+    return os.fspath(path).encode(defenc, "surrogateescape")
+
+
+def index_entry_sort_key(entry: "BaseIndexEntry") -> Tuple[bytes, int]:
+    """Sort key ordering entries the way git does, by raw path bytes then stage.
+
+    Git orders index and tree entries by the unsigned byte values of their
+    paths. A plain :class:`str` comparison orders decoded paths differently as
+    soon as they contain non-ASCII bytes, so all byte-level git artefacts
+    (index files and trees) must be produced in raw-byte order.
+    """
+    return (index_path_bytes(entry.path), entry.stage)
 
 
 def hook_path(name: str, git_dir: PathLike) -> str:
@@ -167,8 +192,9 @@ def write_cache(
         beginoffset = tell()
         write(entry.ctime_bytes)  # ctime
         write(entry.mtime_bytes)  # mtime
-        path_str = str(entry.path)
-        path: bytes = force_bytes(path_str, encoding=defenc)
+        # Encode with surrogateescape so paths read from an index containing
+        # non-UTF-8 bytes round-trip back to exactly those bytes.
+        path: bytes = index_path_bytes(entry.path)
         plen = len(path) & CE_NAMEMASK  # Path length
         assert plen == len(path), "Path %s too long to fit into index" % entry.path
         flags = plen | (entry.flags & CE_NAMEMASK_INV)  # Clear possible previous values.
@@ -261,7 +287,10 @@ def read_cache(
         mtime = unpack(">8s", read(8))[0]
         (dev, ino, mode, uid, gid, size, sha, flags) = unpack(">LLLLLL20sH", read(20 + 4 * 6 + 2))
         path_size = flags & CE_NAMEMASK
-        path = read(path_size).decode(defenc)
+        # Git stores paths as raw bytes. Valid UTF-8 decodes normally; each
+        # byte that cannot be decoded becomes U+DC00 plus its byte value, so
+        # the original bytes are recoverable and distinct names never collide.
+        path = read(path_size).decode(defenc, "surrogateescape")
 
         real_size = (tell() - beginoffset + 8) & ~7
         read((beginoffset + real_size) - tell())
@@ -323,18 +352,24 @@ def write_tree_from_cache(
             raise UnmergedEntriesError(entry)
         # END abort on unmerged
         ci += 1
-        rbound = entry.path.find("/", si)
+        # All path arithmetic happens on the raw bytes git stores in the
+        # index: "/" is the only directory separator, and git's ordering is
+        # byte-wise. Names for the emitted tree entries are byte slices decoded
+        # with surrogateescape, which keeps non-UTF-8 bytes reversible.
+        entry_path = index_path_bytes(entry.path)
+        rbound = entry_path.find(b"/", si)
         if rbound == -1:
             # It's not a tree.
-            tree_items.append((entry.binsha, entry.mode, entry.path[si:]))
+            name = entry_path[si:].decode(defenc, "surrogateescape")
+            tree_items.append((entry.binsha, entry.mode, name))
         else:
             # Find common base range.
-            base = entry.path[si:rbound]
+            base = entry_path[si:rbound]
             xi = ci
             while xi < end:
-                oentry = entries[xi]
-                orbound = oentry.path.find("/", si)
-                if orbound == -1 or oentry.path[si:orbound] != base:
+                other_path = index_path_bytes(entries[xi].path)
+                orbound = other_path.find(b"/", si)
+                if orbound == -1 or other_path[si:orbound] != base:
                     break
                 # END abort on base mismatch
                 xi += 1
@@ -343,7 +378,7 @@ def write_tree_from_cache(
             # Enter recursion.
             # ci - 1 as we want to count our current item as well.
             sha, _tree_entry_list = write_tree_from_cache(entries, odb, slice(ci - 1, xi), rbound + 1)
-            tree_items.append((sha, S_IFDIR, base))
+            tree_items.append((sha, S_IFDIR, base.decode(defenc, "surrogateescape")))
 
             # Skip ahead.
             ci = xi

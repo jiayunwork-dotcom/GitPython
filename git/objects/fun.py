@@ -63,11 +63,12 @@ def tree_to_stream(entries: Sequence[EntryTup], write: Callable[["ReadableBuffer
 
         # Here it comes: If the name is actually unicode, the replacement below will not
         # work as the binsha is not part of the ascii unicode encoding - hence we must
-        # convert to an UTF-8 string for it to work properly. According to my tests,
-        # this is exactly what git does, that is it just takes the input literally,
-        # which appears to be UTF-8 on linux.
+        # convert to raw bytes for it to work properly. Git stores tree names as raw
+        # bytes (UTF-8 in the normal case); surrogateescape reproduces names that were
+        # read from index entries containing non-UTF-8 bytes, so the written tree
+        # matches what git itself produces.
         if isinstance(name, str):
-            name_bytes = name.encode(defenc)
+            name_bytes = name.encode(defenc, "surrogateescape")
         else:
             name_bytes = name  # type: ignore[unreachable]  # check runtime types - is always str?
         write(b"".join((mode_str, b" ", name_bytes, b"\0", binsha)))

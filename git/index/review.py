@@ -33,7 +33,7 @@ from git.objects.commit import Commit
 from git.objects.fun import traverse_tree_recursive
 from git.util import hex_to_bin
 
-from .fun import S_IFGITLINK, run_commit_hook
+from .fun import S_IFGITLINK, index_path_bytes, run_commit_hook
 from .typ import IndexEntry
 
 # typing ----------------------------------------------------------------------
@@ -137,8 +137,14 @@ class StagedReview(NamedTuple):
 
 
 def _normalize_path(path: PathLike) -> str:
-    """Return the repository-relative, forward-slash form of `path`."""
-    return os.fspath(path).replace("\\", "/").strip("/")
+    """Return the repository-relative form of `path` without leading/trailing slashes.
+
+    Only ``/`` separates directories: backslashes, spaces and newlines are
+    ordinary name characters and are kept untouched. Surrogates produced when
+    reading an index entry with non-UTF-8 bytes are preserved, so the result
+    matches the keys of :attr:`StagedReview.entries`.
+    """
+    return os.fspath(path).strip("/")
 
 
 def _hexsha(binsha: bytes) -> str:
@@ -295,7 +301,10 @@ def _review_changes(
     # END collect both sides
 
     result = []
-    for path in sorted(changes):
+    # Git orders paths by their raw byte values; sorting the decoded strings
+    # would put paths with lone surrogates (non-UTF-8 bytes) in a different
+    # place than the order git uses.
+    for path in sorted(changes, key=index_path_bytes):
         before, after = changes[path]
         if before is not None and after is not None and before == after:
             # Unchanged paths are not part of the review diff.
@@ -365,7 +374,9 @@ def _write_review_index(repo: "Repo", review: StagedReview) -> "IndexFile":
     os.close(fd)
 
     entries = []
-    for path in sorted(review.entries):
+    # Write entries in git's raw-byte path order so the temporary index is
+    # exactly what a native git command would produce for the same tree.
+    for path in sorted(review.entries, key=index_path_bytes):
         mode, binsha = review.entries[path]
         entries.append(IndexEntry((mode, binsha, 0, path)))
     # END build sorted stage-0 entries

@@ -31,7 +31,7 @@ from git.exc import (
     InvalidGitRepositoryError,
     UnmergedEntriesError,
 )
-from git.index.fun import hook_path, run_commit_hook
+from git.index.fun import hook_path, index_entry_sort_key, index_path_bytes, run_commit_hook
 from git.index.typ import BaseIndexEntry, IndexEntry
 from git.index.util import TemporaryFileSwap
 from git.objects import Blob
@@ -49,6 +49,30 @@ from test.lib import (
 HOOKS_SHEBANG = "#!/usr/bin/env sh\n"
 
 _logger = logging.getLogger(__name__)
+
+
+def _git_quote_path(raw_path: bytes) -> bytes:
+    """C-quote a raw path the way ``git update-index --index-info`` expects.
+
+    Ordinary printable characters are kept; special bytes use the same
+    backslash escapes git itself prints (``\\n``, ``\\\\``, octal ...).
+    """
+    out = ['"']
+    for byte in raw_path:
+        if byte == ord('"'):
+            out.append('\\"')
+        elif byte == ord("\\"):
+            out.append("\\\\")
+        elif byte == ord("\n"):
+            out.append("\\n")
+        elif byte == ord("\t"):
+            out.append("\\t")
+        elif 0x20 <= byte < 0x7F:
+            out.append(chr(byte))
+        else:
+            out.append("\\%03o" % byte)
+    out.append('"')
+    return "".join(out).encode("ascii")
 
 
 def _get_windows_ansi_encoding():
@@ -1217,6 +1241,106 @@ class TestIndex(TestBase):
             non_normalized_path = "/" + non_normalized_path[1:].replace("/", "//")
 
         rw_repo.index.add(non_normalized_path)
+
+    @with_rw_directory
+    def test_index_non_utf8_paths_round_trip(self, rw_dir):
+        # A v2 index written by native git with names that are not valid UTF-8
+        # must be readable, and writing it back must preserve every raw byte.
+        repo = Repo.init(rw_dir)
+        with repo.config_writer() as cw:
+            cw.set_value("user", "name", "T")
+            cw.set_value("user", "email", "t@e.com")
+
+        # Raw path names: an invalid byte, a backslash (a plain name character
+        # on Linux), a space, a newline and a slash-separated directory.
+        raw_paths = [b"bad\xffname", b"back\\slash", b"with space", b"line\nbreak", b"dir/nested\xff"]
+        blob_ids = {}
+        for raw_path in raw_paths:
+            istream = repo.odb.store(IStream("blob", 0, BytesIO(b"")))
+            blob_ids[raw_path] = istream.binsha
+
+        index_path = osp.join(repo.git_dir, "index")
+        info = b"".join(
+            b"100644 %s 0\t%s\n" % (blob_ids[raw_path].hex().encode(), _git_quote_path(raw_path))
+            for raw_path in raw_paths
+        )
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = index_path
+        subprocess.run(["git", "-C", rw_dir, "update-index", "--index-info"], input=info, env=env, check=True)
+
+        index = IndexFile(repo, index_path)
+        # Every name is reachable by its decoded str key with lone surrogates.
+        for raw_path in raw_paths:
+            str_path = raw_path.decode("utf-8", "surrogateescape")
+            entry = index.entries[(str_path, 0)]
+            assert entry.stage == 0
+            assert entry.binsha == blob_ids[raw_path]
+            # The raw bytes round-trip exactly, including the 0xff byte.
+            assert index_path_bytes(entry.path) == raw_path
+        # END each name is separately reachable
+
+        # Distinct names must never collapse into the same key.
+        assert len(index.entries) == len(raw_paths)
+
+        # index.write() followed by index.update() keeps path, mode and object id.
+        before = {key: (entry.mode, entry.binsha, str(entry.path)) for key, entry in index.entries.items()}
+        index.write()
+        index.update()
+        after = {key: (entry.mode, entry.binsha, str(entry.path)) for key, entry in index.entries.items()}
+        assert after == before
+
+        # Native git can still read the index GitPython wrote and derives the
+        # same tree id as index.write_tree().
+        git_tree = subprocess.run(
+            ["git", "-C", rw_dir, "write-tree"], env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert index.write_tree().hexsha == git_tree
+
+    @with_rw_directory
+    def test_write_tree_matches_git_when_byte_and_str_order_differ(self, rw_dir):
+        # b"a\x80" and b"a\xc2\x80" sort differently by raw bytes than by the
+        # decoded code points, yet write_tree() must produce git's tree id.
+        repo = Repo.init(rw_dir)
+        raw_paths = [b"a\x80", b"a\xc2\x80", b"z\xff", b"Z\xff", b"back\\slash"]
+        entries = {}
+        for raw_path in raw_paths:
+            istream = repo.odb.store(IStream("blob", len(raw_path), BytesIO(raw_path)))
+            str_path = raw_path.decode("utf-8", "surrogateescape")
+            entries[(str_path, 0)] = IndexEntry((0o100644, istream.binsha, 0, str_path))
+        # END build in-memory-only entries
+
+        index = repo.index
+        index.entries = entries
+
+        # Prove the ordering really does diverge between bytes and code points.
+        byte_order = [index_path_bytes(e.path) for e in index._entries_sorted()]
+        str_order = [index_path_bytes(e.path) for e in sorted(entries.values(), key=lambda e: e.path)]
+        assert byte_order != str_order
+
+        # In-memory changes count for write_tree; the on-disk index is untouched.
+        disk_index = osp.join(repo.git_dir, "index")
+        assert not osp.exists(disk_index)
+        tree = index.write_tree()
+        assert not osp.exists(disk_index)
+
+        # Reference tree built by git plumbing from the same entries.
+        git_index = osp.join(repo.git_dir, "git-made-index")
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = git_index
+        info = b"".join(
+            b"100644 %s 0\t%s\n" % (entry.binsha.hex().encode(), _git_quote_path(index_path_bytes(entry.path)))
+            for entry in sorted(entries.values(), key=index_entry_sort_key)
+        )
+        subprocess.run(["git", "-C", rw_dir, "update-index", "--index-info"], input=info, env=env, check=True)
+        git_tree = subprocess.run(
+            ["git", "-C", rw_dir, "write-tree"], env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert tree.hexsha == git_tree
+
+        # The returned tree exposes every entry, including tricky names.
+        for raw_path in raw_paths:
+            obj = tree[raw_path.decode("utf-8", "surrogateescape")]
+            assert obj.data_stream.read() == raw_path
 
 
 class TestIndexUtils:

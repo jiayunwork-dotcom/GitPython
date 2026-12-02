@@ -12,6 +12,7 @@ parsing helpers that reuse the repository's existing ``diff_index_raw``,
 ``diff_change_in_type_raw`` and ``ls_tree_a`` fixtures.
 """
 
+import io
 import os
 import os.path as osp
 from stat import S_IFLNK
@@ -19,13 +20,60 @@ import subprocess
 
 import pytest
 
+from gitdb.base import IStream
+
 from git import IndexFile, Repo, StagedReview
 from git.exc import HookExecutionError
-from git.index.review import parse_ls_tree_entries, parse_raw_diff_lines
+from git.index.fun import index_path_bytes
+from git.index.review import _normalize_path, parse_ls_tree_entries, parse_raw_diff_lines
 
 from test.lib import TestBase, fixture, with_rw_directory
 
 HOOKS_SHEBANG = "#!/usr/bin/env sh\n"
+
+
+def _git_quote_path(raw_path: bytes) -> bytes:
+    """C-quote a raw path for ``git update-index --index-info`` input."""
+    out = ['"']
+    for byte in raw_path:
+        if byte == ord('"'):
+            out.append('\\"')
+        elif byte == ord("\\"):
+            out.append("\\\\")
+        elif byte == ord("\n"):
+            out.append("\\n")
+        elif byte == ord("\t"):
+            out.append("\\t")
+        elif 0x20 <= byte < 0x7F:
+            out.append(chr(byte))
+        else:
+            out.append("\\%03o" % byte)
+    out.append('"')
+    return "".join(out).encode("ascii")
+
+
+def _stage_raw_entries(repo, entries):
+    """Stage ``(raw path bytes, mode, content bytes)`` entries via git.
+
+    Building the index with native git keeps the test independent of whether
+    the filesystem can represent the non-UTF-8 names. Returns a mapping of raw
+    path to the stored blob's binary SHA.
+    """
+    info = b""
+    blob_ids = {}
+    for raw_path, mode, content in entries:
+        istream = repo.odb.store(IStream("blob", len(content), io.BytesIO(content)))
+        blob_ids[raw_path] = istream.binsha
+        info += b"%o %s 0\t%s\n" % (mode, istream.binsha.hex().encode(), _git_quote_path(raw_path))
+    env = dict(os.environ)
+    env["GIT_INDEX_FILE"] = osp.join(repo.git_dir, "index")
+    subprocess.run(
+        ["git", "-C", repo.working_tree_dir, "update-index", "--index-info"],
+        input=info,
+        env=env,
+        check=True,
+    )
+    return blob_ids
 
 
 def _make_hook(git_dir, name, content, make_exec=True):
@@ -103,6 +151,19 @@ class TestReviewParsing:
         # Tree entries carry the directory mode, blobs the regular-file mode.
         assert entries["bin"][0] == 0o40000
         assert entries["Rakefile"][0] == 0o100644
+
+    def test_normalize_path_keeps_name_characters(self):
+        # Only "/" separates directories; backslash, space and newline are
+        # ordinary name characters that must be preserved verbatim.
+        assert _normalize_path("back\\slash") == "back\\slash"
+        assert _normalize_path("with space") == "with space"
+        assert _normalize_path("line\nbreak") == "line\nbreak"
+        assert _normalize_path("dir/file") == "dir/file"
+        # Leading and trailing slashes are trimmed, internal ones kept.
+        assert _normalize_path("/dir/file/") == "dir/file"
+        # Lone surrogates representing non-UTF-8 bytes survive normalization.
+        tricky = b"bad\xffname".decode("utf-8", "surrogateescape")
+        assert _normalize_path(tricky) == tricky
 
 
 class TestStagedReview(TestBase):
@@ -248,6 +309,70 @@ class TestStagedReview(TestBase):
             fp.write(base.hexsha + "\n")
         with pytest.raises(ValueError):
             repo.index.review_staged("refs/heads/" + repo.head.reference.name)
+
+    @with_rw_directory
+    def test_review_non_utf8_and_special_paths(self, rw_dir):
+        repo, base = _init_repo(rw_dir)
+        branch = "refs/heads/" + repo.head.reference.name
+
+        # An invalid UTF-8 byte, a backslash (an ordinary name character on
+        # Linux, not a separator), a space, a newline and a slash-separated
+        # directory with another invalid byte.
+        raw_entries = [
+            (b"bad\xffname", 0o100644, b"bad byte\n"),
+            (b"back\\slash", 0o100644, b"backslash\n"),
+            (b"with space", 0o100644, b"space\n"),
+            (b"line\nbreak", 0o100644, b"newline\n"),
+            (b"dir/nested\xff", 0o100644, b"nested bad byte\n"),
+            (b"link\xff", S_IFLNK, b"back\\slash"),
+        ]
+        blob_ids = _stage_raw_entries(repo, raw_entries)
+
+        index = repo.index
+        review = index.review_staged(branch)
+
+        # changes stay sorted by path in git's raw-byte order.
+        change_paths = [change[0] for change in review.changes]
+        assert change_paths == sorted(change_paths, key=index_path_bytes)
+
+        # Every tricky name is separately reachable and returns reviewed bytes.
+        for raw_path, mode, content in raw_entries:
+            str_path = raw_path.decode("utf-8", "surrogateescape")
+            assert review.entries[str_path] == (mode, blob_ids[raw_path])
+            assert review.read_staged(str_path) == content
+        # END each name round-trips through the review
+
+        # A backslash is never treated as a directory separator.
+        assert "back/slash" not in review.entries
+        with pytest.raises(KeyError):
+            review.read_staged("back/slash")
+
+        # The reviewed tree is exactly what git writes for the same index.
+        git_tree = subprocess.run(
+            ["git", "-C", rw_dir, "write-tree"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert review.tree_binsha.hex() == git_tree
+
+        # tree[path] reads files and directories, including tricky names.
+        tree = index.write_tree()
+        assert tree["back\\slash"].data_stream.read() == b"backslash\n"
+        assert tree["dir"]["nested\udcff"].data_stream.read() == b"nested bad byte\n"
+        assert tree["dir/nested\udcff"].data_stream.read() == b"nested bad byte\n"
+
+    @with_rw_directory
+    def test_review_stays_readable_after_restaging_special_paths(self, rw_dir):
+        repo, _base = _init_repo(rw_dir)
+        branch = "refs/heads/" + repo.head.reference.name
+        _stage_raw_entries(repo, [(b"bad\xffname", 0o100644, b"first\n")])
+        index = repo.index
+        review = index.review_staged(branch)
+        first_oid = review.entries["bad\udcffname"][1]
+
+        # Re-stage different bytes under the same tricky name after reviewing.
+        _stage_raw_entries(repo, [(b"bad\xffname", 0o100644, b"second\n")])
+        index.update()
+        assert review.entries["bad\udcffname"][1] == first_oid
+        assert review.read_staged("bad\udcffname") == b"first\n"
 
 
 class TestCommitReviewed(TestBase):
@@ -472,3 +597,58 @@ class TestCommitReviewed(TestBase):
         commit = repo.index.commit_reviewed(review, "empty tree")
         assert len(commit.tree) == 0
         assert repo.commit(branch).hexsha == commit.hexsha
+
+    @with_rw_directory
+    def test_publish_special_paths_with_inspecting_hook(self, rw_dir):
+        repo, base = _init_repo(rw_dir)
+        git_dir = repo.git_dir
+        branch = "refs/heads/" + repo.head.reference.name
+        raw_entries = [
+            (b"bad\xffname", 0o100644, b"bad byte\n"),
+            (b"back\\slash", 0o100644, b"backslash\n"),
+            (b"dir/nested\xff", 0o100644, b"nested\n"),
+            (b"link\xff", S_IFLNK, b"back\\slash"),
+        ]
+        _stage_raw_entries(repo, raw_entries)
+        index = repo.index
+        review = index.review_staged(branch)
+
+        # The hook inspects its private index and must see the reviewed tree.
+        _make_hook(
+            git_dir,
+            "pre-commit",
+            'test "$(git write-tree)" = "%s"\n' % review.tree_binsha.hex(),
+        )
+        commit = index.commit_reviewed(review=review, message="special names")
+        assert commit.tree.hexsha == review.tree_binsha.hex()
+        assert [parent.hexsha for parent in commit.parents] == [base.hexsha]
+
+        # Native git lists every raw name in the published tree.
+        listed = subprocess.run(
+            ["git", "-C", rw_dir, "ls-tree", "-r", "-z", branch], capture_output=True, check=True
+        ).stdout
+        listed_paths = {record.split(b"\t", 1)[1] for record in listed.split(b"\0") if record}
+        for raw_path, _mode, _content in raw_entries:
+            assert raw_path in listed_paths
+
+        # The default index still contains the staged tricky names.
+        for raw_path, _mode, _content in raw_entries:
+            assert (raw_path.decode("utf-8", "surrogateescape"), 0) in index.entries
+
+    @with_rw_directory
+    def test_hook_modifying_special_path_tree_raises_value_error(self, rw_dir):
+        repo, base = _init_repo(rw_dir)
+        branch = "refs/heads/" + repo.head.reference.name
+        _stage_raw_entries(repo, [(b"bad\xffname", 0o100644, b"bad byte\n")])
+        index = repo.index
+        review = index.review_staged(branch)
+        _make_hook(
+            repo.git_dir,
+            "pre-commit",
+            "echo extra > extra.txt && git add extra.txt\n",
+        )
+
+        with pytest.raises(ValueError):
+            index.commit_reviewed(review=review, message="mutated")
+        assert repo.commit(branch).hexsha == base.hexsha
+        assert ("extra.txt", 0) not in index.entries
